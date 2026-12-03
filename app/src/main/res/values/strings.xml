@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">FaceSwapLive</string>
+    <string name="pick_source">Pick Source Face</string>
+    <string name="swap">Swap</string>
+    <string name="camera_permission_denied">Camera permission is required to run the face swap.</string>
+    <string name="no_face_detected">No face detected in source image</string>
+</resources>
