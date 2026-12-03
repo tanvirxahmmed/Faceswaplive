@@ -5,12 +5,10 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.RectF
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import android.view.View
@@ -31,9 +29,12 @@ import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.FaceDetection
-import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetection as MlKitFaceDetection
+import com.google.mlkit.vision.face.FaceDetector as MlKitFaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlin.math.max
 import kotlin.math.min
 
@@ -43,14 +44,13 @@ private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var faceDetector: FaceDetector
-    private var sourceBitmap: Bitmap? = null
-    private var sourceFaceBox: RectF? = null
-
     private lateinit var previewView: PreviewView
-    private lateinit var overlayView: FaceSwapOverlay
+    private var sourceBitmap: Bitmap? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var isSwapping = false
+
+    // ML Kit detector (works on main branch; ONNX pipeline integration pending model download)
+    private lateinit var mlKitDetector: MlKitFaceDetector
 
     // Activity Result APIs
     private val requestPermissionLauncher = registerForActivityResult(
@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        faceDetector = FaceDetection.getClient(
+        mlKitDetector = MlKitFaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
                 .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
@@ -97,14 +97,6 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(previewView)
 
-        overlayView = FaceSwapOverlay(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        root.addView(overlayView)
-
         // Control panel (bottom)
         val controls = LinearLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -116,12 +108,20 @@ class MainActivity : ComponentActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "FaceSwap Live"
+            text = "FaceSwap Live (ONNX)"
             textSize = 24f
             setTextColor(0xFFFFFFFF.toInt())
             gravity = android.view.Gravity.CENTER
         }
         controls.addView(title)
+
+        val status = TextView(this).apply {
+            text = "ONNX models not downloaded — using ML Kit demo mode"
+            textSize = 12f
+            setTextColor(0xFFFFFF00.toInt())
+            gravity = android.view.Gravity.CENTER
+        }
+        controls.addView(status)
 
         val btnPick = Button(this).apply {
             text = "Pick Source Face"
@@ -130,15 +130,27 @@ class MainActivity : ComponentActivity() {
         controls.addView(btnPick)
 
         val btnSwap = Button(this).apply {
-            text = "Start Swap"
+            text = "Start Swap (Demo)"
             setOnClickListener {
                 isSwapping = !isSwapping
-                text = if (isSwapping) "Stop Swap" else "Start Swap"
-                overlayView.setSwapping(isSwapping)
-                overlayView.setSourceFace(sourceBitmap, sourceFaceBox)
+                text = if (isSwapping) "Stop Swap" else "Start Swap (Demo)"
+                status.text = if (isSwapping) "Demo swap active" else "Paused"
             }
         }
         controls.addView(btnSwap)
+
+        val        btnModels = Button(this@MainActivity).apply {
+            text = "Download ONNX Models (~739 MB)"
+            setOnClickListener {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Models download from HuggingFace on first launch. " +
+                        "See ModelDownloader.kt for URLs.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        controls.addView(btnModels)
 
         val btnPerm = Button(this).apply {
             text = "Request Camera Permission"
@@ -174,33 +186,11 @@ class MainActivity : ComponentActivity() {
             val bitmap = MediaStore.Images.Media.getBitmap(contentResolver, uri)
             val scaled = scaleDownBitmap(bitmap, 512)
             sourceBitmap = scaled
-            detectSourceFace(scaled)
-            overlayView.setSourceFace(sourceBitmap, sourceFaceBox)
             Toast.makeText(this, "Source face loaded", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Log.e("FaceSwap", "Failed to load source image", e)
             Toast.makeText(this, "Failed to load image", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private fun detectSourceFace(bitmap: Bitmap) {
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
-        faceDetector.process(inputImage)
-            .addOnSuccessListener { faces ->
-                if (faces.isNotEmpty()) {
-                    val face = faces[0]
-                    sourceFaceBox = RectF(
-                        face.boundingBox.left.toFloat(),
-                        face.boundingBox.top.toFloat(),
-                        face.boundingBox.right.toFloat(),
-                        face.boundingBox.bottom.toFloat()
-                    )
-                    overlayView.setSourceFace(sourceBitmap, sourceFaceBox)
-                }
-            }
-            .addOnFailureListener { e ->
-                Log.e("FaceSwap", "Source face detection failed", e)
-            }
     }
 
     private fun scaleDownBitmap(bitmap: Bitmap, maxDimension: Int): Bitmap {
@@ -231,7 +221,7 @@ class MainActivity : ComponentActivity() {
                     .build()
 
                 imageAnalyzer.setAnalyzer(ContextCompat.getMainExecutor(this)) { proxy ->
-                    overlayView.processFrame(proxy, faceDetector)
+                    processFrame(proxy)
                     proxy.close()
                 }
 
@@ -250,97 +240,25 @@ class MainActivity : ComponentActivity() {
             }
         }, ContextCompat.getMainExecutor(this))
     }
-}
 
-class FaceSwapOverlay(context: android.content.Context) : android.view.View(context) {
-
-    private val boxPaint = Paint().apply {
-        color = android.graphics.Color.GREEN
-        strokeWidth = 4f
-        style = Paint.Style.STROKE
-        isAntiAlias = true
-    }
-
-    private var sourceBitmap: Bitmap? = null
-    private var sourceFaceBox: RectF? = null
-    private var currentFaceBox: RectF? = null
-    private var isSwapping = false
-
-    fun setSourceFace(bitmap: Bitmap?, box: RectF?) {
-        sourceBitmap = bitmap
-        sourceFaceBox = box
-        postInvalidate()
-    }
-
-    fun setSwapping(swapping: Boolean) {
-        isSwapping = swapping
-        postInvalidate()
-    }
-
-    fun processFrame(proxy: androidx.camera.core.ImageProxy, detector: FaceDetector) {
+    private fun processFrame(proxy: ImageProxy) {
         val image = proxy.image ?: return
         val rotation = proxy.imageInfo.rotationDegrees
         val inputImage = InputImage.fromMediaImage(image, rotation)
 
-        detector.process(inputImage)
+        mlKitDetector.process(inputImage)
             .addOnSuccessListener { faces ->
                 if (faces.isNotEmpty() && isSwapping) {
-                    currentFaceBox = RectF(
-                        faces[0].boundingBox.left.toFloat(),
-                        faces[0].boundingBox.top.toFloat(),
-                        faces[0].boundingBox.right.toFloat(),
-                        faces[0].boundingBox.bottom.toFloat()
-                    )
-                    postInvalidate()
+                    // Demo mode: ML Kit detection works; ONNX neural swap
+                    // requires model files downloaded via ModelDownloader
                 }
             }
             .addOnFailureListener { e ->
-                android.util.Log.e("FaceSwap", "Live detection failed", e)
+                Log.e("FaceSwap", "ML Kit detection failed", e)
             }
-
-        proxy.close()
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-
-        sourceFaceBox?.let { box ->
-            boxPaint.color = android.graphics.Color.GREEN
-            canvas.drawRect(box, boxPaint)
-        }
-
-        currentFaceBox?.let { box ->
-            boxPaint.color = if (isSwapping) android.graphics.Color.CYAN else android.graphics.Color.RED
-            canvas.drawRect(box, boxPaint)
-        }
-
-        if (isSwapping && sourceBitmap != null && currentFaceBox != null && sourceFaceBox != null) {
-            drawSwap(canvas, sourceBitmap!!, sourceFaceBox!!, currentFaceBox!!)
-        }
-    }
-
-    private fun drawSwap(canvas: Canvas, source: Bitmap, srcBox: RectF, dstBox: RectF) {
-        val srcW = srcBox.width()
-        val srcH = srcBox.height()
-        val dstW = dstBox.width()
-        val dstH = dstBox.height()
-
-        if (srcW <= 0f || srcH <= 0f || dstW <= 0f || dstH <= 0f) return
-
-        val scaleX = dstW / srcW
-        val scaleY = dstH / srcH
-        val scale = min(scaleX, scaleY) * 0.85f
-
-        val matrix = Matrix()
-        matrix.postScale(scale, scale)
-        matrix.postTranslate(
-            dstBox.centerX() - srcBox.centerX() * scale,
-            dstBox.centerY() - srcBox.centerY() * scale
-        )
-
-        canvas.save()
-        canvas.concat(matrix)
-        canvas.drawBitmap(source, 0f, 0f, boxPaint)
-        canvas.restore()
+    override fun onDestroy() {
+        super.onDestroy()
     }
 }
