@@ -50,4 +50,5 @@ dependencies {
     implementation("androidx.camera:camera-view:1.4.0")
     implementation("com.google.mlkit:face-detection:16.1.6")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
 }
